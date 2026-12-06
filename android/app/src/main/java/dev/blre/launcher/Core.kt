@@ -24,6 +24,14 @@ data class GameBuild(
     val size: Long,
     val label: String?,
     val importedAt: Long,
+    /**
+     * Where the core kept this build's bytes.
+     *
+     * Answered by `library.list`, not rebuilt here: the layout
+     * (`<root>/apks/<sha256>.apk`) belongs to the core, and a second copy of it
+     * in Kotlin would be a second thing to keep in step.
+     */
+    val apkPath: String,
 ) {
     val displayName: String
         get() = label?.takeIf { it.isNotBlank() } ?: "Minecraft $versionName"
@@ -114,6 +122,47 @@ data class ScriptGlobal(val name: String, val arity: Int)
 data class ScriptApi(val globals: List<ScriptGlobal>, val hooks: List<String>)
 
 /**
+ * One hook point the core could place, and the symbol it found for it.
+ *
+ * `value` stays out of this class on purpose: the core reads the file, so what it
+ * can report is an offset inside `libminecraftpe.so`. That is not an address, and
+ * showing it as one would invite someone to trust a number the device decides.
+ */
+data class HookPoint(
+    val id: String,
+    val modpe: String,
+    val symbol: String,
+    val required: Boolean,
+)
+
+/** A hook point this build cannot provide, with every symbol that was tried. */
+data class MissingHook(
+    val id: String,
+    val modpe: String,
+    val required: Boolean,
+    val tried: List<String>,
+)
+
+/**
+ * What `hooks.plan` decided about one build.
+ *
+ * The point of asking before launching: a version whose required symbols are
+ * absent is refused with a sentence, instead of a start that dies inside
+ * `dlopen` where the only visible symptom is a black screen.
+ */
+data class HookPlan(
+    val abi: String,
+    val usable: Boolean,
+    val summary: String,
+    val resolved: List<HookPoint>,
+    val missing: List<MissingHook>,
+) {
+    /** The gaps that actually block injection; optional ones only cost one API. */
+    val blocking: List<MissingHook>
+        get() = missing.filter { it.required }
+}
+
+/**
  * Typed wrapper over the bridge.
  *
  * Every method runs on [Dispatchers.IO]: the core reads and hashes a whole APK
@@ -164,6 +213,7 @@ object Core {
             size = o.optLong("size"),
             label = o.optString("label").takeIf { it.isNotBlank() },
             importedAt = o.optLong("imported_at"),
+            apkPath = o.optString("apk"),
         )
     }
 
@@ -177,6 +227,56 @@ object Core {
         )
         val arr = data.optJSONArray("versions") ?: return@withContext emptyList()
         (0 until arr.length()).map { parseBuild(arr.getJSONObject(it)) }
+    }
+
+    /**
+     * Ask the core whether this build can be injected into at all.
+     *
+     * Only the build's own APK is read — nothing is launched and nothing is
+     * patched — so this is safe to call from a list screen.
+     */
+    suspend fun hookPlan(build: GameBuild): HookPlan = withContext(Dispatchers.IO) {
+        val data = call(
+            JSONObject()
+                .put("cmd", "hooks.plan")
+                .put("path", build.apkPath)
+                .toString()
+        )
+        val plan = data.optJSONObject("plan") ?: JSONObject()
+
+        val resolved = plan.optJSONArray("resolved")?.let { arr ->
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                HookPoint(
+                    id = o.optString("id"),
+                    modpe = o.optString("modpe"),
+                    symbol = o.optString("symbol"),
+                    required = o.optBoolean("required", true),
+                )
+            }
+        } ?: emptyList()
+
+        val missing = plan.optJSONArray("missing")?.let { arr ->
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                MissingHook(
+                    id = o.optString("id"),
+                    modpe = o.optString("modpe"),
+                    required = o.optBoolean("required", true),
+                    tried = o.optJSONArray("tried")?.let { t ->
+                        (0 until t.length()).map { t.getString(it) }
+                    } ?: emptyList(),
+                )
+            }
+        } ?: emptyList()
+
+        HookPlan(
+            abi = data.optString("abi"),
+            usable = data.optBoolean("usable", false),
+            summary = data.optString("summary"),
+            resolved = resolved,
+            missing = missing,
+        )
     }
 
     suspend fun import(root: String, path: String): ImportResult = withContext(Dispatchers.IO) {

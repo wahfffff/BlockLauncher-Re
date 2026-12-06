@@ -759,3 +759,25 @@ fn a_zip_on_disk_is_checked_from_its_central_directory() {
     std::fs::write(&junk, b"not a zip at all").unwrap();
     assert!(!apk::file_has_entry(&junk, "nmod_manifest.json"));
 }
+
+#[test]
+fn the_library_reports_where_each_apk_lives() {
+    // `library.list` answers with the APK path so the UI never reconstructs the
+    // core's layout. That is only useful if the path is real, so this asserts the
+    // answer names a file the import actually wrote.
+    let dir = TempDir::new("apk-path");
+    let mut lib = Library::open(dir.path()).unwrap();
+    lib.import(&sample_apk(1, 23, &["arm64-v8a"])).unwrap();
+    let sha = lib.versions()[0].sha256.clone();
+
+    let reply = blre_core::bridge::dispatch(&format!(
+        r#"{{"cmd":"library.list","root":"{}"}}"#,
+        dir.path().display()
+    ));
+    let expected = dir.path().join("apks").join(format!("{sha}.apk"));
+    assert!(
+        reply.contains(&format!("\"apk\":\"{}\"", expected.display())),
+        "reply did not name {expected:?}: {reply}"
+    );
+    assert!(expected.exists(), "{expected:?} was named but does not exist");
+}

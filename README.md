@@ -39,12 +39,12 @@ rather than the roadmap restated as if it were done.
 | nmod packages (zip + manifest, overrides, per-ABI libraries) | **done off-device** | `cargo test`; nothing is extracted or loaded yet |
 | Legacy `.mod` patches (PTP container: author line, payload size) | **read only** | `cargo test` against 8 real files; the payload is not applied — see `docs/LEGACY-MOD.md` |
 | Launch planning (ABI choice, mod filtering, ordering) | **done** | `cargo test` |
-| Hook-point resolution (ELF dynamic symbols vs. real game builds) | **done off-device** | `cargo test`, plus a real 0.14.3 `libminecraftpe.so` (30,992 symbols) — see `docs/HOOKS.md` |
+| Hook-point resolution (ELF dynamic symbols vs. real game builds) | **done off-device** | `cargo test`, plus a real 0.14.3 `libminecraftpe.so` (30,992 symbols); the verdict is on the build card's “注入” button — see `docs/HOOKS.md` |
 | JNI bridge | **done** | `cargo test` for the bridge; the symbol name is checked by the APK build |
 | Android UI (Compose Material 3) | **three lists** | CI builds and inspects the APK; nobody has looked at it on a phone yet |
 | Actual game launch / injection | not started | — |
 
-`cargo test` runs 133 cases on a host machine. The format readers are tested
+`cargo test` runs 153 cases on a host machine. The format readers are tested
 against archives this repository *builds byte by byte* in the test file, so the
 tests cannot pass by repeating the reader's own mistake.
 

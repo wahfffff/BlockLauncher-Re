@@ -85,11 +85,8 @@ fn handle(request: &str) -> std::result::Result<Value, Failure> {
 
         "library.list" => {
             let lib = open(&req)?;
-            let versions: Vec<Value> = lib
-                .versions()
-                .iter()
-                .map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
-                .collect();
+            let versions: Vec<Value> =
+                lib.versions().iter().map(|v| version_json(&lib, v)).collect();
             Ok(json!({
                 "root": lib.root().to_string_lossy(),
                 "count": versions.len(),
@@ -109,7 +106,7 @@ fn handle(request: &str) -> std::result::Result<Value, Failure> {
             let out = lib.import(&bytes).map_err(Failure::from_core)?;
             Ok(json!({
                 "deduped": out.deduped,
-                "entry": out.entry,
+                "entry": version_json(&lib, &out.entry),
                 "count": lib.versions().len(),
             }))
         }
@@ -254,6 +251,23 @@ fn open(req: &Value) -> std::result::Result<Library, Failure> {
 fn open_packs(req: &Value) -> std::result::Result<PackStore, Failure> {
     let root = string_arg(req, "root")?;
     PackStore::open(Path::new(&root)).map_err(Failure::from_core)
+}
+
+/// A version entry plus where its bytes actually live.
+///
+/// The APK path is part of the answer rather than something the UI reconstructs:
+/// the layout is the core's (`<root>/apks/<sha256>.apk`), and a second copy of
+/// that rule in Kotlin is a second thing to keep in sync. Callers that need the
+/// file — `hooks.plan`, and later the launch path — read `apk` and do not guess.
+fn version_json(lib: &Library, v: &crate::catalog::VersionEntry) -> Value {
+    let mut out = serde_json::to_value(v).unwrap_or(Value::Null);
+    if let Value::Object(map) = &mut out {
+        map.insert(
+            "apk".to_string(),
+            Value::String(lib.apk_path(&v.sha256).to_string_lossy().into_owned()),
+        );
+    }
+    out
 }
 
 #[cfg(test)]

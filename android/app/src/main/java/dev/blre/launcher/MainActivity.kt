@@ -15,9 +15,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
@@ -83,6 +86,19 @@ private enum class Section(val label: String, val emptyTitle: String, val emptyB
     ),
 }
 
+/**
+ * The hook check for one build, in whatever state it is in.
+ *
+ * One value instead of three (`busy`, `plan`, `error`) so the dialog cannot show
+ * a stale plan next to a fresh error: every transition replaces the whole record.
+ */
+private data class HookCheck(
+    val build: GameBuild,
+    val plan: HookPlan? = null,
+    val error: String? = null,
+    val busy: Boolean = true,
+)
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -122,6 +138,20 @@ private fun LauncherApp() {
     var showAbout by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<GameBuild?>(null) }
     var pendingPackDelete by remember { mutableStateOf<TexturePack?>(null) }
+    var hookCheck by remember { mutableStateOf<HookCheck?>(null) }
+
+    // Reading the APK is the whole cost of this check, and it is tens of
+    // megabytes of ZIP plus an ELF symbol scan — never on the main thread.
+    fun inspectHooks(build: GameBuild) {
+        hookCheck = HookCheck(build)
+        scope.launch {
+            hookCheck = try {
+                HookCheck(build, plan = Core.hookPlan(build), busy = false)
+            } catch (t: Throwable) {
+                HookCheck(build, error = t.message ?: t.toString(), busy = false)
+            }
+        }
+    }
 
     fun refresh() {
         scope.launch {
@@ -314,7 +344,12 @@ private fun LauncherApp() {
                     )
 
                     else -> when (tab) {
-                        Section.BUILDS -> BuildsList(builds, tab, onDelete = { pendingDelete = it })
+                        Section.BUILDS -> BuildsList(
+                            builds = builds,
+                            tab = tab,
+                            onDelete = { pendingDelete = it },
+                            onInspect = { inspectHooks(it) },
+                        )
 
                         Section.PACKS -> PacksList(
                             packs = packs,
@@ -339,6 +374,10 @@ private fun LauncherApp() {
                 }
             }
         }
+    }
+
+    hookCheck?.let { check ->
+        HookDialog(check = check, onDismiss = { hookCheck = null })
     }
 
     pendingDelete?.let { build ->
@@ -428,7 +467,12 @@ private fun LauncherApp() {
 // ------------------------------------------------------------------- lists
 
 @Composable
-private fun BuildsList(builds: List<GameBuild>, tab: Section, onDelete: (GameBuild) -> Unit) {
+private fun BuildsList(
+    builds: List<GameBuild>,
+    tab: Section,
+    onDelete: (GameBuild) -> Unit,
+    onInspect: (GameBuild) -> Unit,
+) {
     if (builds.isEmpty()) {
         Message(tab.emptyTitle, tab.emptyBody, action = null, onAction = null)
         return
@@ -439,7 +483,11 @@ private fun BuildsList(builds: List<GameBuild>, tab: Section, onDelete: (GameBui
     ) {
         item { ListHeader("共 ${builds.size} 个版本") }
         items(builds, key = { it.id }) { build ->
-            BuildCard(build = build, onDelete = { onDelete(build) })
+            BuildCard(
+                build = build,
+                onDelete = { onDelete(build) },
+                onInspect = { onInspect(build) },
+            )
         }
     }
 }
@@ -528,6 +576,112 @@ private fun ModCard(mod: ModEntry) {
 }
 
 @Composable
+private fun HookDialog(check: HookCheck, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("注入检查") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 400.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "${check.build.displayName} · ${check.build.versionName}",
+                    style = MaterialTheme.typography.titleSmall,
+                )
+
+                when {
+                    check.busy -> {
+                        CircularProgressIndicator(modifier = Modifier.height(24.dp))
+                        Text(
+                            text = "正在读取这个 APK 的符号表…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    check.error != null -> Text(
+                        text = check.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+
+                    else -> {
+                        val plan = check.plan
+                        if (plan != null) {
+                            Text(
+                                text = if (plan.usable) "可以注入" else "不能注入",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (plan.usable) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.error,
+                            )
+                            Text(
+                                text = plan.summary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = "ABI ${plan.abi} · ${plan.resolved.size} 个钩子点已定位",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.outline,
+                            )
+
+                            // The blocking point gets the symbols that were tried:
+                            // "missing" alone leaves the reader nothing to add for
+                            // a new game version.
+                            if (plan.blocking.isNotEmpty()) {
+                                Text(
+                                    text = "缺少必需符号",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                                plan.blocking.forEach { miss ->
+                                    Text(
+                                        text = "· ${miss.modpe}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                    if (miss.tried.isNotEmpty()) {
+                                        Text(
+                                            text = "  试过：${miss.tried.joinToString("、")}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.outline,
+                                        )
+                                    }
+                                }
+                            }
+
+                            val optional = plan.missing.filterNot { it.required }
+                            if (optional.isNotEmpty()) {
+                                Text(
+                                    text = "${optional.size} 个可选 API 不可用：" +
+                                        optional.joinToString("、") { it.modpe },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.outline,
+                                )
+                            }
+
+                            if (plan.resolved.isNotEmpty()) {
+                                Text(
+                                    text = "已定位：" + plan.resolved.joinToString("、") { it.modpe },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.outline,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        },
+    )
+}
+
+@Composable
 private fun ListHeader(text: String) {
     Text(
         text = text,
@@ -538,7 +692,7 @@ private fun ListHeader(text: String) {
 }
 
 @Composable
-private fun BuildCard(build: GameBuild, onDelete: () -> Unit) {
+private fun BuildCard(build: GameBuild, onDelete: () -> Unit, onInspect: () -> Unit) {
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -564,6 +718,10 @@ private fun BuildCard(build: GameBuild, onDelete: () -> Unit) {
                     color = MaterialTheme.colorScheme.outline,
                 )
             }
+            // "注入" rather than "检查": what the answer decides is whether this
+            // build can be injected into, and naming the button after the outcome
+            // is what makes the dialog's verdict mean something.
+            TextButton(onClick = onInspect) { Text("注入") }
             TextButton(onClick = onDelete) { Text("删除") }
         }
     }
